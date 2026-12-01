@@ -151,17 +151,19 @@ async def _build_prize_coupon(session: AsyncSession, user_id: int, prize: Roulet
     return coupon
 
 
-def _add_discount_min_rule(session: AsyncSession, coupon: Coupon, prize: RoulettePrize) -> None:
-    """Compra mínima de un cupón de descuento, si el premio la tiene
-    (RoulettePrize.min_purchase). Sin esta regla el checkout no la exige."""
+def _add_discount_rules(session: AsyncSession, coupon: Coupon, prize: RoulettePrize) -> None:
+    """Reglas de un cupón de descuento: un solo uso y, si el premio la tiene,
+    compra mínima (RoulettePrize.min_purchase). Sin estas reglas el checkout
+    no exige ninguna de las dos."""
+    rules = [
+        ("usage_limit_per_user", "lte", {"limit": 1}),
+        ("usage_limit_total", "lte", {"limit": 1}),
+    ]
     if prize.min_purchase:
+        rules.append(("min_order_amount", "gte", {"amount": prize.min_purchase}))
+    for rule_type, operator, value in rules:
         session.add(
-            CouponRule(
-                coupon_id=coupon.id_coupon,
-                rule_type="min_order_amount",
-                operator="gte",
-                value={"amount": prize.min_purchase},
-            )
+            CouponRule(coupon_id=coupon.id_coupon, rule_type=rule_type, operator=operator, value=value)
         )
 
 
@@ -453,7 +455,7 @@ async def spin_roulette(
         )
         session.add(coupon)
         await session.flush()
-        _add_discount_min_rule(session, coupon, prize)
+        _add_discount_rules(session, coupon, prize)
     elif prize.prize_type == "MANUAL_CLAIM" and roulette.slug not in MANUAL_CLAIM_LEGACY_SLUGS:
         coupon = await _build_prize_coupon(session, current_user.id, prize)
     elif prize.prize_type == "POINTS":
@@ -718,7 +720,7 @@ async def spin_vip_roulette(
         )
         session.add(coupon)
         await session.flush()
-        _add_discount_min_rule(session, coupon, prize)
+        _add_discount_rules(session, coupon, prize)
     elif prize.prize_type == "MANUAL_CLAIM" and roulette.slug not in MANUAL_CLAIM_LEGACY_SLUGS:
         coupon = await _build_prize_coupon(session, current_user.id, prize)
     elif prize.prize_type == "POINTS":
