@@ -151,6 +151,20 @@ async def _build_prize_coupon(session: AsyncSession, user_id: int, prize: Roulet
     return coupon
 
 
+def _add_discount_min_rule(session: AsyncSession, coupon: Coupon, prize: RoulettePrize) -> None:
+    """Compra mínima de un cupón de descuento, si el premio la tiene
+    (RoulettePrize.min_purchase). Sin esta regla el checkout no la exige."""
+    if prize.min_purchase:
+        session.add(
+            CouponRule(
+                coupon_id=coupon.id_coupon,
+                rule_type="min_order_amount",
+                operator="gte",
+                value={"amount": prize.min_purchase},
+            )
+        )
+
+
 def _pick_weighted_prize(prizes: list[RoulettePrize]) -> RoulettePrize:
     eligible = [p for p in prizes if p.stock is None or p.stock > 0]
     if not eligible:
@@ -198,6 +212,9 @@ def _serialize_spin_result(spin: RouletteSpin, prize: RoulettePrize, coupon: Cou
     elif prize.prize_type == "MANUAL_CLAIM":
         # Giros anteriores a los premios con cupón: se reclaman por WhatsApp.
         claim_message = f"Escríbenos por WhatsApp con tu código de giro #{spin.id} para reclamar tu premio."
+    elif coupon is not None and prize.min_purchase:
+        minimum = f"{prize.min_purchase:,}".replace(",", ".")
+        claim_message = f"Válido en compras desde ${minimum}."
     else:
         claim_message = None
     return {
@@ -216,7 +233,7 @@ def _serialize_spin_result(spin: RouletteSpin, prize: RoulettePrize, coupon: Cou
                 "percentage_off": coupon.percentage_off,
                 "expiration_date": coupon.expiration_date.isoformat(),
                 "unlocks_prize": is_prize_coupon,
-                "min_purchase": _prize_min_purchase(prize) if is_prize_coupon else None,
+                "min_purchase": _prize_min_purchase(prize) if is_prize_coupon else prize.min_purchase,
             }
             if coupon
             else None
@@ -436,6 +453,7 @@ async def spin_roulette(
         )
         session.add(coupon)
         await session.flush()
+        _add_discount_min_rule(session, coupon, prize)
     elif prize.prize_type == "MANUAL_CLAIM" and roulette.slug not in MANUAL_CLAIM_LEGACY_SLUGS:
         coupon = await _build_prize_coupon(session, current_user.id, prize)
     elif prize.prize_type == "POINTS":
@@ -700,6 +718,7 @@ async def spin_vip_roulette(
         )
         session.add(coupon)
         await session.flush()
+        _add_discount_min_rule(session, coupon, prize)
     elif prize.prize_type == "MANUAL_CLAIM" and roulette.slug not in MANUAL_CLAIM_LEGACY_SLUGS:
         coupon = await _build_prize_coupon(session, current_user.id, prize)
     elif prize.prize_type == "POINTS":
@@ -822,7 +841,7 @@ async def get_my_coupons(
         .order_by(Coupon.expiration_date.asc())
     )
     rows = result.all()
-    min_purchases = await _prize_coupon_min_purchases(session, [c.id_coupon for c, prize_name in rows if prize_name])
+    min_purchases = await _prize_coupon_min_purchases(session, [c.id_coupon for c, _ in rows])
     return {
         "data": [
             {
