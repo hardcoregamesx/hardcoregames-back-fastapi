@@ -22,6 +22,7 @@ from ..models import (
     CouponRedemption,
     ProductAlias,
 )
+from ..services.search_match import search_ids
 from ..util.util_auth import get_current_user, get_current_user_optional, require_agent_api_key
 from .shopping_car import _effective_price
 
@@ -59,6 +60,26 @@ def _normalize_search_text(value: str) -> str:
     from unidecode import unidecode
 
     return unidecode(value).lower().replace(' ', '')
+
+async def _search_product_ids(session: AsyncSession, text_query: str) -> list[int]:
+    """Ids de los productos que responden a una busqueda escrita por un cliente.
+
+    Ver services/search_match.py. ALIAS_MAP (fifa, cod, gta...) conserva su
+    comportamiento de siempre.
+    """
+    products = (await session.execute(select(Product.id_product, Product.title))).all()
+
+    mapped = ALIAS_MAP.get(_normalize_search_text(text_query))
+    if mapped:
+        patterns = [_normalize_search_text(a) for a in mapped]
+        return [
+            pid for pid, title in products
+            if any(pat in _normalize_search_text(title or "") for pat in patterns)
+        ]
+
+    aliases = (await session.execute(select(ProductAlias.producto_id, ProductAlias.alias))).all()
+    return search_ids(text_query, products, aliases)
+
 
 class CartItem(BaseModel):
     """Single item in the cart used for coupon validation."""
@@ -648,29 +669,7 @@ async def list_products(
     query = select(Product).options(selectinload(Product.consoles)).order_by(case((select(func.count(GameDetail.id_game_detail)).where(GameDetail.producto_id == Product.id_product).where(GameDetail.stock > 0).where(GameDetail.precio > 0).correlate(Product).scalar_subquery() == 0, 1), else_=0), Product.id_product)
 
     if search:
-        search_norm = _normalize_search_text(search)
-        title_expr = func.replace(func.unaccent(func.lower(Product.title)), ' ', '')
-
-        # If search matches an alias, search for all mapped aliases
-        if search_norm in ALIAS_MAP:
-            alias_patterns = [
-                f"%{_normalize_search_text(alias)}%"
-                for alias in ALIAS_MAP[search_norm]
-            ]
-            conditions = [title_expr.ilike(pat) for pat in alias_patterns]
-            query = query.where(or_(*conditions))
-        else:
-            pattern = f"%{search_norm}%"
-            alias_subquery = (
-                select(ProductAlias.producto_id)
-                .where(func.lower(ProductAlias.alias) == search.lower())
-            )
-            query = query.where(
-                or_(
-                    title_expr.ilike(pattern),
-                    Product.id_product.in_(alias_subquery)
-                )
-            )
+        query = query.where(Product.id_product.in_(await _search_product_ids(session, search)))
 
     result = await session.execute(query)
     products = result.scalars().all()
@@ -1083,16 +1082,7 @@ async def filter_products(
         conditions.append(product_price <= max_price)
 
     if q:
-        q_norm = _normalize_search_text(q)
-        title_expr = func.replace(func.unaccent(func.lower(Product.title)), ' ', '')
-        if q_norm in ALIAS_MAP:
-            alias_patterns = [
-                f"%{_normalize_search_text(alias)}%"
-                for alias in ALIAS_MAP[q_norm]
-            ]
-            conditions.append(or_(*[title_expr.ilike(pat) for pat in alias_patterns]))
-        else:
-            conditions.append(title_expr.ilike(f"%{q_norm}%"))
+        conditions.append(Product.id_product.in_(await _search_product_ids(session, q)))
 
     if type_id is not None:
         conditions.append(cast(Product.type_id_id, Integer) == type_id)
@@ -1490,28 +1480,8 @@ async def search_products(q: str, offset: int = 0, limit: int = 20, use_trgm: bo
     if not q:
         return {"data": []}
 
-    search_norm = _normalize_search_text(q)
-    title_expr = func.replace(func.unaccent(func.lower(Product.title)), ' ', '')
-
-    if search_norm in ALIAS_MAP:
-        alias_patterns = [
-            f"%{_normalize_search_text(alias)}%"
-            for alias in ALIAS_MAP[search_norm]
-        ]
-        conditions = [title_expr.ilike(pat) for pat in alias_patterns]
-        base = select(Product).options(selectinload(Product.consoles)).where(or_(*conditions))
-    else:
-        pattern = f"%{search_norm}%"
-        alias_subquery = (
-            select(ProductAlias.producto_id)
-            .where(func.lower(ProductAlias.alias) == q.lower())
-        )
-        base = select(Product).options(selectinload(Product.consoles)).where(
-            or_(
-                title_expr.ilike(pattern),
-                Product.id_product.in_(alias_subquery)
-            )
-        )
+    matched = await _search_product_ids(session, q)
+    base = select(Product).options(selectinload(Product.consoles)).where(Product.id_product.in_(matched))
 
     if use_trgm:
         base = base.order_by(func.similarity(Product.title, q).desc())
