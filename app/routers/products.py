@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 import asyncio
+import random
 from sqlalchemy import select, func, or_, and_, cast, Integer, literal, case, text
 from sqlalchemy.orm import selectinload
 
@@ -1849,6 +1850,71 @@ async def get_most_sold_products(
     return {"data": data}
 
 
+# Cuantos de los mas vendidos entran en la rotacion del relleno.
+_RECOMMENDED_POOL = 60
+
+
+async def _recommended_ids(session: AsyncSession, user_id: int | None, total: int) -> list[int]:
+    """Ids recomendados, en orden. Solo productos con una variante comprable.
+
+    1. Con compras: primero misma consola y mismo genero, luego solo misma
+       consola, luego solo mismo genero (desempate: mas vendidos, calificacion).
+    2. Se completa con los mas vendidos, rotando en cada peticion y poniendo
+       antes los de las consolas del usuario.
+    """
+    in_stock: dict[int, set[int]] = {}
+    for pid, console_id in (await session.execute(
+        select(GameDetail.producto_id, GameDetail.consola_id)
+        .where(GameDetail.stock > 0, GameDetail.precio > 0, GameDetail.producto_id.isnot(None))
+    )).all():
+        in_stock.setdefault(pid, set()).add(console_id)
+
+    bought: set[int] = set()
+    consoles: set[int] = set()
+    if user_id is not None:
+        for pid, console_id in (await session.execute(
+            select(SaleDetail.producto_id, GameDetail.consola_id)
+            .outerjoin(GameDetail, GameDetail.id_game_detail == SaleDetail.combinacion_id)
+            .where(SaleDetail.usuario_id == user_id)
+        )).all():
+            if pid is not None:
+                bought.add(pid)
+            if console_id is not None:
+                consoles.add(console_id)
+
+    sales = dict((await session.execute(
+        select(SaleDetail.producto_id, func.count(SaleDetail.id_sale_detail))
+        .group_by(SaleDetail.producto_id)
+    )).all())
+
+    # tipo_juego_id: ver el comentario de /by-game-type sobre el cast.
+    info = {
+        pid: (genre, rating or 0)
+        for pid, genre, rating in (await session.execute(
+            select(Product.id_product, cast(Product.tipo_juego_id, Integer), Product.calification)
+        )).all()
+    }
+    available = [pid for pid in info if pid in in_stock and pid not in bought]
+    genres = {info[pid][0] for pid in bought if pid in info and info[pid][0] is not None}
+
+    def affinity(pid: int) -> int:
+        return (2 if in_stock[pid] & consoles else 0) + (1 if info[pid][0] in genres else 0)
+
+    def popularity(pid: int) -> tuple:
+        return (-sales.get(pid, 0), -info[pid][1], pid)
+
+    personal = sorted(
+        (pid for pid in available if affinity(pid)),
+        key=lambda pid: (-affinity(pid), *popularity(pid)),
+    )[:total]
+
+    rest = sorted(set(available) - set(personal), key=popularity)
+    pool = rest[:max(_RECOMMENDED_POOL, total)]
+    random.shuffle(pool)
+    pool.sort(key=lambda pid: not (in_stock[pid] & consoles))
+    return (personal + pool + rest[len(pool):])[:total]
+
+
 @router.get("/recommended")
 async def get_recommended_products(
     limit: int = 20,
@@ -1858,60 +1924,16 @@ async def get_recommended_products(
 ):
     """Personalized "recomendados para ti" for the home page.
 
-    - Usuario logueado con compras: productos de la misma categoria
-      (``tipo_juego_id``, mismo criterio que ``/{id_product}/related``) de
-      lo que ya compro (via ``products_saledetail``, la fuente real de
-      "que compro" un usuario), excluyendo lo que ya tiene.
-    - Anonimo, o logueado sin compras, o sin productos restantes en sus
-      categorias: seleccion aleatoria (cambia en cada request, asi que
-      varia por cada inicio de sesion).
+    Ver ``_recommended_ids`` para el criterio.
     """
-
-    products: list[Product] = []
-
-    if current_user is not None:
-        purchased_result = await session.execute(
-            select(SaleDetail.producto_id).where(SaleDetail.usuario_id == current_user.id)
-        )
-        purchased_ids = {row[0] for row in purchased_result.all() if row[0] is not None}
-
-        if purchased_ids:
-            # tipo_juego_id esta declarado String(50) en el modelo pero la
-            # columna real en Postgres es integer (igual que type_id_id) --
-            # sin el cast, "!=" o "IN" contra un literal de texto revientan
-            # con UndefinedFunctionError. Mismo patron que /by-game-type.
-            categories_result = await session.execute(
-                select(cast(Product.tipo_juego_id, Integer))
-                .where(Product.id_product.in_(purchased_ids), Product.tipo_juego_id.isnot(None))
-                .distinct()
-            )
-            categories = {row[0] for row in categories_result.all() if row[0] is not None}
-
-            if categories:
-                query = (
-                    select(Product)
-                    .options(selectinload(Product.consoles))
-                    .where(
-                        cast(Product.tipo_juego_id, Integer).in_(categories),
-                        Product.id_product.notin_(purchased_ids),
-                    )
-                    .order_by(Product.calification.desc())
-                )
-                if offset:
-                    query = query.offset(offset)
-                query = query.limit(limit)
-                result = await session.execute(query)
-                products = result.scalars().all()
-
-    if not products:
-        query = (
-            select(Product)
-            .options(selectinload(Product.consoles))
-            .order_by(func.random())
-            .limit(limit)
-        )
-        result = await session.execute(query)
-        products = result.scalars().all()
+    ids = (await _recommended_ids(
+        session, current_user.id if current_user else None, offset + limit
+    ))[offset:]
+    result = await session.execute(
+        select(Product).options(selectinload(Product.consoles)).where(Product.id_product.in_(ids))
+    )
+    by_id = {p.id_product: p for p in result.scalars().all()}
+    products = [by_id[pid] for pid in ids]
 
     product_ids = [p.id_product for p in products]
     min_prices = await _get_min_prices_for_products(session, product_ids)
