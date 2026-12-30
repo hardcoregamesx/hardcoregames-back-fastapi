@@ -12,7 +12,7 @@ import secrets
 from app.database import get_session
 from app.models import User, UserCustomized
 
-SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key-here-CHANGE-IN-PRODUCTION")
+SECRET_KEY = os.getenv("SECRET_KEY") or secrets.token_urlsafe(50)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "120"))
 RESET_SECRET_KEY = os.getenv("RESET_SECRET_KEY", SECRET_KEY)
